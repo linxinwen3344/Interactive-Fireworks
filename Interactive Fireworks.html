@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>专属文字烟花</title>
+    <style>
+        body {
+            background: #000;
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            cursor: crosshair;
+        }
+
+        canvas {
+            display: block;
+        }
+
+        .tips {
+            position: absolute;
+            top: 20px;
+            width: 100%;
+            text-align: center;
+            color: rgba(255, 255, 255, 0.5);
+            font-family: 'Microsoft YaHei', sans-serif;
+            font-size: 14px;
+            pointer-events: none;
+            user-select: none;
+            letter-spacing: 2px;
+            text-shadow: 0 0 5px rgba(0,0,0,0.8);
+        }
+    </style>
+</head>
+<body>
+
+    <div class="tips">点击屏幕绽放专属名字</div>
+    <canvas id="canvas"></canvas>
+
+    <script>
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        
+        let cw = window.innerWidth;
+        let ch = window.innerHeight;
+        
+        let fireworks = [];
+        let particles = [];
+        let ripples = [];
+        
+        // 名字库
+        const nameList = ["江俊", "林晗涵", "林新文"];
+        // 缓存文字的点阵数据，避免每次爆炸都重新计算，提高性能
+        const textPointCache = {};
+
+        let hue = 120;
+        // 修改：发射速度降低（数值越大越慢）
+        // 原先是 8，现在改为 20，降低到原先的大约一半速度（频率变低）
+        let limiterTotal = 20;
+        let limiterTick = 0;
+        let timerTotal = 80;
+        let timerTick = 0;
+        let mx;
+        let my;
+        let isMouseDown = false;
+
+        function resize() {
+            cw = window.innerWidth;
+            ch = window.innerHeight;
+            canvas.width = cw;
+            canvas.height = ch;
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        function random(min, max) {
+            return Math.random() * (max - min) + min;
+        }
+
+        function calculateDistance(p1x, p1y, p2x, p2y) {
+            let xDistance = p1x - p2x;
+            let yDistance = p1y - p2y;
+            return Math.sqrt(Math.pow(xDistance, 2) + Math.pow(yDistance, 2));
+        }
+
+        // --- 核心：将文字转换为点阵坐标 ---
+        function getTextPoints(text) {
+            if (textPointCache[text]) {
+                return textPointCache[text];
+            }
+
+            const fontSize = 80; // 字体大小，决定爆炸文字的大小
+            const tCanvas = document.createElement('canvas');
+            const tCtx = tCanvas.getContext('2d');
+            tCanvas.width = 300; // 临时画布宽度
+            tCanvas.height = 150;
+            
+            tCtx.font = `bold ${fontSize}px "Microsoft YaHei", sans-serif`;
+            tCtx.fillStyle = '#fff';
+            tCtx.textAlign = 'center';
+            tCtx.textBaseline = 'middle';
+            tCtx.fillText(text, tCanvas.width / 2, tCanvas.height / 2);
+
+            const imgData = tCtx.getImageData(0, 0, tCanvas.width, tCanvas.height);
+            const buffer32 = new Uint32Array(imgData.data.buffer);
+            const points = [];
+
+            // 修改：扫描步长从 4 改为 3
+            // 这样会采集更多的点，粒子数量大约增加 1 倍 (16/9 ≈ 1.77倍)
+            for (let y = 0; y < tCanvas.height; y += 3) {
+                for (let x = 0; x < tCanvas.width; x += 3) {
+                    if (buffer32[y * tCanvas.width + x]) {
+                        points.push({
+                            x: x - tCanvas.width / 2, // 坐标归一化到中心
+                            y: y - tCanvas.height / 2
+                        });
+                    }
+                }
+            }
+            
+            textPointCache[text] = points;
+            return points;
+        }
+
+        // 预加载文字数据
+        nameList.forEach(name => getTextPoints(name));
+
+        // --- 点击波纹 ---
+        class Ripple {
+            constructor(x, y) {
+                this.x = x;
+                this.y = y;
+                this.radius = 0;
+                this.maxRadius = 50;
+                this.speed = 2;
+                this.alpha = 1;
+                this.decay = 0.03;
+                this.hue = hue;
+            }
+            update(index) {
+                this.radius += this.speed;
+                this.alpha -= this.decay;
+                if (this.alpha <= 0) ripples.splice(index, 1);
+            }
+            draw() {
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+                ctx.strokeStyle = `hsla(${this.hue}, 100%, 70%, ${this.alpha})`;
+                ctx.lineWidth = 2;
+                ctx.stroke();
+            }
+        }
+
+        // --- 烟花升空 ---
+        class Firework {
+            constructor(sx, sy, tx, ty) {
+                this.x = sx;
+                this.y = sy;
+                this.sx = sx;
+                this.sy = sy;
+                this.tx = tx;
+                this.ty = ty;
+                this.distanceToTarget = calculateDistance(sx, sy, tx, ty);
+                this.distanceTraveled = 0;
+                this.coordinates = [];
+                this.coordinateCount = 3;
+                while(this.coordinateCount--) {
+                    this.coordinates.push([this.x, this.y]);
+                }
+                this.angle = Math.atan2(ty - sy, tx - sx);
+                this.speed = 2;
+                this.acceleration = 1.05;
+                this.brightness = random(50, 70);
+                this.targetRadius = 1;
+            }
+            update(index) {
+                this.coordinates.pop();
+                this.coordinates.unshift([this.x, this.y]);
+                
+                if(this.targetRadius < 8) this.targetRadius += 0.3;
+                else this.targetRadius = 1;
+                
+                this.speed *= this.acceleration;
+                let vx = Math.cos(this.angle) * this.speed;
+                let vy = Math.sin(this.angle) * this.speed;
+                this.distanceTraveled = calculateDistance(this.sx, this.sy, this.x + vx, this.y + vy);
+                
+                if(this.distanceTraveled >= this.distanceToTarget) {
+                    createParticles(this.tx, this.ty); // 爆炸！
+                    fireworks.splice(index, 1);
+                } else {
+                    this.x += vx;
+                    this.y += vy;
+                }
+            }
+            draw() {
+                ctx.beginPath();
+                ctx.moveTo(this.coordinates[this.coordinates.length - 1][0], this.coordinates[this.coordinates.length - 1][1]);
+                ctx.lineTo(this.x, this.y);
+                ctx.strokeStyle = 'hsl(' + hue + ', 100%, ' + this.brightness + '%)';
+                ctx.stroke();
+                
+                ctx.beginPath();
+                ctx.arc(this.tx, this.ty, this.targetRadius, 0, Math.PI * 2);
+                ctx.strokeStyle = 'hsl(' + hue + ', 100%, ' + this.brightness + '%)';
+                ctx.stroke();
+            }
+        }
+
+        // --- 文字粒子 ---
+        class Particle {
+            constructor(x, y, offsetX, offsetY, colorHue) {
+                this.x = x + offsetX; // 初始位置 = 爆炸中心 + 文字偏移
+                this.y = y + offsetY;
+                this.offsetX = offsetX;
+                this.offsetY = offsetY;
+                
+                // 粒子稍微向外扩散一点点，制造爆炸膨胀感
+                this.vx = offsetX * 0.05 + random(-0.5, 0.5); 
+                this.vy = offsetY * 0.05 + random(-0.5, 0.5); 
+                
+                this.friction = 0.94; // 阻力，让文字定格一会儿
+                this.gravity = 0.5;   // 缓慢下落
+                
+                this.hue = colorHue; 
+                this.brightness = random(60, 90); // 更亮一点
+                this.alpha = 1;
+                this.decay = random(0.01, 0.02); // 消失速度
+                
+                // 修改：粒子尺寸减半
+                // 原先是 1.5-2.5，现在改为 0.8-1.5，让文字更细腻
+                this.size = random(0.8, 1.5); 
+            }
+
+            update(index) {
+                this.vx *= this.friction;
+                this.vy *= this.friction;
+                
+                this.x += this.vx;
+                this.y += this.vy + this.gravity;
+                
+                this.alpha -= this.decay;
+                if(this.alpha <= this.decay) {
+                    particles.splice(index, 1);
+                }
+            }
+
+            draw() {
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+                // 使用更鲜艳的颜色
+                ctx.fillStyle = 'hsla(' + this.hue + ', 100%, ' + this.brightness + '%, ' + this.alpha + ')';
+                ctx.fill();
+            }
+        }
+
+        // 创建爆炸（文字形状）
+        function createParticles(x, y) {
+            // 随机选一个名字
+            const text = nameList[Math.floor(Math.random() * nameList.length)];
+            const points = getTextPoints(text);
+            // 随机颜色基调
+            const baseHue = random(0, 360);
+
+            // 遍历点阵数据生成粒子
+            points.forEach(point => {
+                // 加一点随机色彩偏移
+                particles.push(new Particle(x, y, point.x, point.y, baseHue + random(-20, 20)));
+            });
+        }
+
+        function loop() {
+            requestAnimationFrame(loop);
+            
+            hue = random(0, 360);
+            
+            ctx.globalCompositeOperation = 'destination-out';
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.5)'; 
+            ctx.fillRect(0, 0, cw, ch);
+            
+            ctx.globalCompositeOperation = 'lighter';
+            
+            let i = fireworks.length;
+            while(i--) {
+                fireworks[i].draw();
+                fireworks[i].update(i);
+            }
+            
+            let j = particles.length;
+            while(j--) {
+                particles[j].draw();
+                particles[j].update(j);
+            }
+            
+            let k = ripples.length;
+            while(k--) {
+                ripples[k].draw();
+                ripples[k].update(k);
+            }
+            
+            if(limiterTick >= limiterTotal) {
+                if(!isMouseDown) {
+                    // 自动发射 (依然是随机文字)
+                    fireworks.push(new Firework(cw / 2, ch, random(cw/4, cw*3/4), random(ch/5, ch/2)));
+                    limiterTick = 0;
+                }
+            } else {
+                limiterTick++;
+            }
+            
+            if(isMouseDown) {
+                timerTick++;
+                if(timerTick >= limiterTotal) {
+                    fireworks.push(new Firework(cw / 2, ch, mx, my));
+                    timerTick = 0;
+                }
+            }
+        }
+
+        canvas.addEventListener('mousemove', function(e) {
+            mx = e.pageX - canvas.offsetLeft;
+            my = e.pageY - canvas.offsetTop;
+        });
+
+        canvas.addEventListener('mousedown', function(e) {
+            e.preventDefault();
+            isMouseDown = true;
+            ripples.push(new Ripple(mx, my));
+            fireworks.push(new Firework(cw / 2, ch, mx, my));
+        });
+
+        canvas.addEventListener('mouseup', function(e) {
+            e.preventDefault();
+            isMouseDown = false;
+        });
+        
+        canvas.addEventListener('touchstart', function(e) {
+            e.preventDefault();
+            isMouseDown = true;
+            mx = e.touches[0].pageX - canvas.offsetLeft;
+            my = e.touches[0].pageY - canvas.offsetTop;
+            ripples.push(new Ripple(mx, my));
+            fireworks.push(new Firework(cw / 2, ch, mx, my));
+        });
+        
+        canvas.addEventListener('touchmove', function(e) {
+            e.preventDefault();
+            mx = e.touches[0].pageX - canvas.offsetLeft;
+            my = e.touches[0].pageY - canvas.offsetTop;
+        });
+
+        canvas.addEventListener('touchend', function(e) {
+            e.preventDefault();
+            isMouseDown = false;
+        });
+
+        loop();
+        
+    </script>
+</body>
+</html>
